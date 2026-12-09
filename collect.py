@@ -325,6 +325,30 @@ def _norm_title(text):
     return unicodedata.normalize('NFKC', text or '').casefold().strip()
 
 
+def _topic_artist_name(channel_title):
+    """'KMNZ - Topic' / 'KMNZ - トピック' からアーティスト名部分を取り出して正規化する。"""
+    s = _norm_title(channel_title)
+    for suf in (' - topic', ' - トピック'):
+        if s.endswith(suf):
+            return s[:-len(suf)].strip()
+    return s
+
+
+def _belongs_to_other_talent(item, name, other_channel_ids, other_topic_ids, other_names):
+    """
+    リリース/Topic 経由の動画が、明らかに他の RK メンバーの所有物（他メンバー本人チャンネルの MV、
+    または他メンバー名義の Topic 曲）であれば True を返す。
+    """
+    snippet = item.get('snippet') or {}
+    cid = snippet.get('channelId') or ''
+    if cid and (cid in other_channel_ids or cid in other_topic_ids):
+        return True
+    artist = _topic_artist_name(snippet.get('channelTitle') or '')
+    if artist and artist != _norm_title(name) and artist in other_names:
+        return True
+    return False
+
+
 def _has_matching_mv(topic_title, own_titles):
     """
     Topic チャンネル経由（OAC未統合）の楽曲について、本人チャンネルに同名 MV が既にあるかを判定する。
@@ -530,7 +554,7 @@ def suspect_items(stats, last):
     return bad
 
 
-def collect_channel(channel, uploads, catalog_videos, flags, last_good):
+def collect_channel(channel, uploads, catalog_videos, flags, last_good, all_channels=None):
     """
     1チャンネルの全動画を取って種別を判定する（スレッドから呼ぶ）。
     戻り値は ({動画ID: 動画}, 最後まで詳細が取れなかった動画ID, 一覧の様子)。
@@ -538,6 +562,11 @@ def collect_channel(channel, uploads, catalog_videos, flags, last_good):
     last_good は動画ごとの「最後に正しく取れた値」（{動画ID: [再生数, 高評価数, コメント数]}）
     """
     name, channel_id = channel['name'], channel['channel_id']
+    peers = [c for c in (all_channels or []) if c.get('name') != name]
+    other_channel_ids = {c['channel_id'] for c in peers if c.get('channel_id')}
+    other_topic_ids = {c['topic_channel_id'] for c in peers if c.get('topic_channel_id')}
+    other_names = {_norm_title(c['name']) for c in peers if c.get('name')}
+
     yt = client()
     known = {vid: c for vid, c in catalog_videos.items() if c.get('タレント') == name}
     active = [vid for vid, c in known.items() if not c.get('外れた日')]
@@ -547,7 +576,12 @@ def collect_channel(channel, uploads, catalog_videos, flags, last_good):
     release_ids, from_topic, rel_ok = list_release_video_ids(
         yt, channel_id, channel.get('topic_channel_id'), name
     )
-    release_only = [vid for vid in release_ids if vid not in listed_set]
+    # 既に他タレントの所有物として台帳に登録されている動画はリリース側から取り込まない（コンピ盤等による乗っ取り防止）
+    release_only = [
+        vid for vid in release_ids
+        if vid not in listed_set
+        and not (vid in catalog_videos and catalog_videos[vid].get('タレント') != name)
+    ]
     release_only_set = set(release_only)
 
     # 通常動画は uploads 一覧で外れ判定。リリース/Topic 曲は /releases が正常取得できたときだけ外れ判定し、一時失敗時は保護する
@@ -574,8 +608,24 @@ def collect_channel(channel, uploads, catalog_videos, flags, last_good):
     details, failed = fetch_details(yt, targets, name)
     items = [details[vid] for vid in targets if vid in details]
 
-    # OAC 未統合の Topic チャンネル経由で新規取得した曲は、本人チャンネルに同名 MV が既にあれば二重登録しない
+    # コンピレーション等で /releases に混入した他メンバーの MV・他メンバー名義 Topic 曲を除外する
     release_all_set = release_only_set | set(keep_release)
+    if release_only_set and peers:
+        filtered_items = []
+        skipped_other = 0
+        for item in items:
+            vid = item['id']
+            if vid in release_only_set and _belongs_to_other_talent(
+                item, name, other_channel_ids, other_topic_ids, other_names
+            ):
+                skipped_other += 1
+                continue
+            filtered_items.append(item)
+        if skipped_other:
+            print(f'  [{name}] リリース内の他メンバー所有曲 {skipped_other}本を除外しました')
+        items = filtered_items
+
+    # OAC 未統合の Topic チャンネル経由で新規取得した曲は、本人チャンネルに同名 MV が既にあれば二重登録しない
     if from_topic and release_only_set:
         own_titles = [
             _norm_title(details[vid]['snippet']['title'])
@@ -674,14 +724,15 @@ def collect_channel(channel, uploads, catalog_videos, flags, last_good):
     return videos, failed, {'listed': len(listed), 'total': total, 'complete': complete, 'gone': gone}
 
 
-def collect_channels(channels, uploads, catalog_videos, flags, last_good):
+def collect_channels(channels, uploads, catalog_videos, flags, last_good, all_channels=None):
     """チャンネルを並列に集め、失敗したチャンネルは少し待って1回だけ取り直す。戻り値は {名前: 結果}（取れなかったものは入らない）"""
     results = {}
+    peers = all_channels if all_channels is not None else channels
 
     def run(targets):
         failed = []
         with ThreadPoolExecutor(max_workers=CHANNEL_WORKERS) as executor:
-            futures = {executor.submit(collect_channel, ch, uploads[ch['name']], catalog_videos, flags, last_good): ch
+            futures = {executor.submit(collect_channel, ch, uploads[ch['name']], catalog_videos, flags, last_good, peers): ch
                        for ch in targets}
             for future in as_completed(futures):
                 ch = futures[future]
@@ -698,6 +749,49 @@ def collect_channels(channels, uploads, catalog_videos, flags, last_good):
         time.sleep(CHANNEL_RETRY_WAIT_SEC)
         run(failed)
     return results
+
+
+def dedupe_release_results(results, channels, catalog_videos):
+    """
+    複数チャンネルの収集結果を突き合わせ、リリース/Topic 経由の動画が他チャンネルの通常動画や
+    既登録の他タレント動画と衝突・重複しないよう整理する。
+    """
+    regular_owner = {}
+    for c in channels:
+        name = c['name']
+        res = results.get(name)
+        if res is None:
+            continue
+        for vid, v in res[0].items():
+            if v.get('source') != 'release':
+                regular_owner[vid] = name
+
+    seen_release = {}
+    for c in channels:
+        name = c['name']
+        res = results.get(name)
+        if res is None:
+            continue
+        videos = res[0]
+        drop = []
+        for vid, v in videos.items():
+            if v.get('source') != 'release':
+                continue
+            if vid in regular_owner and regular_owner[vid] != name:
+                drop.append(vid)
+                continue
+            existing = catalog_videos.get(vid)
+            if existing is not None and existing.get('タレント') != name:
+                drop.append(vid)
+                continue
+            if vid in seen_release and seen_release[vid] != name:
+                drop.append(vid)
+                continue
+            seen_release[vid] = name
+        if drop:
+            for vid in drop:
+                del videos[vid]
+            print(f'  [{name}] 他チャンネルと重複するリリース曲 {len(drop)}本を除外しました')
 
 # ----------------------------------------------------------------
 # 台帳と土台
@@ -716,11 +810,14 @@ def update_catalog(catalog, name, info, result, today):
     videos, _, listing = result
     entries = catalog['videos']
     for vid, v in videos.items():
+        old = entries.get(vid)
+        # 最終防波堤: リリース/Topic 経由の動画が他タレントの既存動画（通常動画含む）を上書きしないようにする
+        if v.get('source') == 'release' and old is not None and old.get('タレント') != name:
+            continue
         new = {'タレント': name, 'タイトル': v['タイトル'], '公開日': v['公開日'], 'duration': v['duration'],
                'type': v['type'], 'auto': v['auto'], 'fixed': v['fixed']}
         if v.get('source') == 'release':
             new['source'] = 'release'
-        old = entries.get(vid)
         if old is None:
             new['初記録'] = today
         else:
@@ -1166,6 +1263,7 @@ def run_daily(now, fill=False):
                            else catalog['channels'].get(c['name'], {}).get('uploads') or 'UU' + c['channel_id'][2:])
                for c in channels}
     results = collect_channels(channels, uploads, catalog['videos'], flags, last_videos)
+    dedupe_release_results(results, channels, catalog['videos'])
 
     # 台帳を先に更新する（今日の新しい動画も、総再生数の合計にシンガーの動画として入るように）
     changed = False
@@ -1243,7 +1341,8 @@ def run_fill(now):
         uploads = {c['name']: (channel_info(items[c['name']])['uploads'] if c['name'] in items
                                else catalog['channels'].get(c['name'], {}).get('uploads') or 'UU' + c['channel_id'][2:])
                    for c in redo}
-        results = collect_channels(redo, uploads, catalog['videos'], flags, last_videos)
+        results = collect_channels(redo, uploads, catalog['videos'], flags, last_videos, all_channels=channels)
+        dedupe_release_results(results, redo, catalog['videos'])
         changed = False
         today_items = {'videos': pending['videos'].get(today, {}), 'channels': pending['channels'].get(today, {})}
         for c in redo:
