@@ -28,11 +28,13 @@ RKMusic_Ledger の収集スクリプト。cron-job.org が毎時0分に GitHub A
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
@@ -80,6 +82,11 @@ TOTALS_FILE = 'summary/daily_totals.json'
 TALENTS_DIR = 'summary/talents'
 TYPES = ('Movie', 'Short', 'LiveArchive')
 TAB_PLAYLISTS = (('UULF', 'Movie'), ('UUSH', 'Short'), ('UULV', 'LiveArchive'))
+RELEASE_PLAYLIST_RE = re.compile(r'OLAK5uy_[A-Za-z0-9_-]+')
+YOUTUBE_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    'Accept-Language': 'ja,en;q=0.8',
+}
 
 # この実行で取り切れなかった分・解消した分。最後に通知に使う
 _report_lock = threading.Lock()
@@ -239,6 +246,95 @@ def list_upload_ids(yt, playlist_id, name=''):
             print(f'  ⚠️  [{name}] 一覧が総件数より{total - len(ids)}本少ないため、{wait}秒後に読み直します ({attempt + 1}/{LIST_RETRIES})')
             time.sleep(wait)
     return ids, total, False
+
+
+def fetch_release_playlist_ids(channel_id):
+    """
+    チャンネルの /releases ページから YouTube Music リリース用プレイリストID（OLAK5uy_...）を抽出する。
+    取得に失敗した場合は None、正常に取得できてリリースが無い場合は [] を返す。
+    """
+    url = f'https://www.youtube.com/channel/{channel_id}/releases'
+    for attempt in range(2):
+        try:
+            resp = requests.get(
+                url, headers=YOUTUBE_HEADERS, cookies={'SOCS': 'CAI'}, timeout=15
+            )
+            if resp.status_code == 200:
+                return list(dict.fromkeys(RELEASE_PLAYLIST_RE.findall(resp.text)))
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(2)
+    return None
+
+
+def list_release_video_ids(yt, channel_id, topic_channel_id=None, name=''):
+    """
+    本人チャンネルの /releases（0件かつ topic_channel_id がある場合は Topic チャンネルの /releases）から
+    リリース曲（アートトラック含む）の動画ID一覧を取得する。
+    戻り値は (動画IDの並び, Topicチャンネル経由か, 全件エラーなく読めたか)。
+    """
+    playlists = fetch_release_playlist_ids(channel_id)
+    if playlists is None:
+        print(f'  ⚠️  [{name}] /releases の取得に失敗しました（既存のリリース曲は保護して継続します）')
+        return [], False, False
+
+    from_topic = False
+    if not playlists and topic_channel_id:
+        playlists = fetch_release_playlist_ids(topic_channel_id)
+        from_topic = True
+        if playlists is None:
+            print(f'  ⚠️  [{name}] Topic チャンネル /releases の取得に失敗しました（既存のリリース曲は保護して継続します）')
+            return [], True, False
+
+    if not playlists:
+        return [], from_topic, True
+
+    ids, seen, ok = [], set(), True
+    for pl in playlists:
+        token = None
+        try:
+            while True:
+                resp = execute_with_retry(yt.playlistItems().list(
+                    part='contentDetails', playlistId=pl, maxResults=50, pageToken=token
+                ))
+                for item in resp.get('items', []):
+                    vid = item['contentDetails']['videoId']
+                    if vid not in seen:
+                        seen.add(vid)
+                        ids.append(vid)
+                token = resp.get('nextPageToken')
+                if not token:
+                    break
+        except HttpError as e:
+            if e.status_code == 404:
+                continue
+            print(f'  ⚠️  [{name}] リリース一覧 {pl} の取得に失敗しました: {e}')
+            ok = False
+        except Exception as e:
+            print(f'  ⚠️  [{name}] リリース一覧 {pl} の取得に失敗しました: {e}')
+            ok = False
+
+    if ids:
+        src = 'Topic /releases' if from_topic else '/releases'
+        print(f'  [{name}] {src}: {len(playlists)}プレイリスト / {len(ids)}曲')
+    return ids, from_topic, ok
+
+
+def _norm_title(text):
+    return unicodedata.normalize('NFKC', text or '').casefold().strip()
+
+
+def _has_matching_mv(topic_title, own_titles):
+    """
+    Topic チャンネル経由（OAC未統合）の楽曲について、本人チャンネルに同名 MV が既にあるかを判定する。
+    曲名が本人動画タイトルと完全一致、または「曲名 + 区切り記号（- / 【 [ ( | 等）」で先頭一致すれば重複とみなす。
+    """
+    nt = _norm_title(topic_title)
+    if not nt:
+        return False
+    pat = re.compile(rf'^{re.escape(nt)}(?:\s*[-–—/／|｜【\[\(]|$)')
+    return any(pat.match(ot) for ot in own_titles)
 
 
 def fetch_details(yt, ids, name='', part='snippet,statistics,liveStreamingDetails,contentDetails'):
@@ -448,17 +544,62 @@ def collect_channel(channel, uploads, catalog_videos, flags, last_good):
 
     listed, total, complete = list_upload_ids(yt, uploads, name)
     listed_set = set(listed)
-    gone = [vid for vid in active if vid not in listed_set]
-    targets = list(listed)
+    release_ids, from_topic, rel_ok = list_release_video_ids(
+        yt, channel_id, channel.get('topic_channel_id'), name
+    )
+    release_only = [vid for vid in release_ids if vid not in listed_set]
+    release_only_set = set(release_only)
+
+    # 通常動画は uploads 一覧で外れ判定。リリース/Topic 曲は /releases が正常取得できたときだけ外れ判定し、一時失敗時は保護する
+    active_regular = [vid for vid in active if known[vid].get('source') != 'release']
+    active_release = [vid for vid in active if known[vid].get('source') == 'release']
+
+    gone_regular = [vid for vid in active_regular if vid not in listed_set]
+    if rel_ok and release_ids:
+        all_present = listed_set | release_only_set
+        gone_release = [vid for vid in active_release if vid not in all_present]
+        keep_release = []
+    else:
+        gone_release = []
+        keep_release = [vid for vid in active_release if vid not in listed_set and vid not in release_only_set]
+
+    gone = gone_regular + gone_release
+    targets = list(listed) + release_only + keep_release
     if not complete:
         # 一覧が欠けたままなので、外されたのか取りこぼしたのか分からない。前日まであった動画はIDを指定して取りに行く
-        targets += gone
-        gone = []
+        targets += gone_regular
+        gone = gone_release
+    # 重複を除いて順序を保つ
+    targets = list(dict.fromkeys(targets))
     details, failed = fetch_details(yt, targets, name)
     items = [details[vid] for vid in targets if vid in details]
 
-    # 自動判定が確定していない動画（新規・配信前・前回タブで分からなかったもの）だけ判定し直す。全部確定済みならタブは読まない
-    unfixed = [item for item in items if not known.get(item['id'], {}).get('fixed')]
+    # OAC 未統合の Topic チャンネル経由で新規取得した曲は、本人チャンネルに同名 MV が既にあれば二重登録しない
+    release_all_set = release_only_set | set(keep_release)
+    if from_topic and release_only_set:
+        own_titles = [
+            _norm_title(details[vid]['snippet']['title'])
+            for vid in listed
+            if vid in details and (
+                known.get(vid, {}).get('type') == 'Movie'
+                or (known.get(vid, {}).get('type') is None and get_duration_seconds(details[vid]) < LIVE_MIN_SEC)
+            )
+        ]
+        filtered_items = []
+        skipped_mv = 0
+        for item in items:
+            vid = item['id']
+            if vid in release_only_set and vid not in known and _has_matching_mv(item['snippet']['title'], own_titles):
+                skipped_mv += 1
+                continue
+            filtered_items.append(item)
+        if skipped_mv:
+            print(f'  [{name}] Topic曲のうち本人MV収録済み {skipped_mv}本を重複除外しました')
+        items = filtered_items
+
+    # 自動判定が確定していない動画（新規・配信前・前回タブで分からなかったもの）だけ判定し直す。
+    # リリース/Topic 曲は本人チャンネルのタブに載らないため、タブ読みの引き金にしない
+    unfixed = [item for item in items if item['id'] not in release_all_set and not known.get(item['id'], {}).get('fixed')]
     tab_types = get_tab_types(yt, channel_id) if unfixed else {}
     short_ids = [
         item['id'] for item in unfixed
@@ -474,13 +615,20 @@ def collect_channel(channel, uploads, catalog_videos, flags, last_good):
     for item in items:
         vid = item['id']
         duration = get_duration_seconds(item)
-        if vid in unfixed_ids:
+        is_release = vid in release_all_set
+        if is_release:
+            live_status = item['snippet'].get('liveBroadcastContent', 'none')
+            if live_status in ('upcoming', 'live') or duration <= 0:
+                auto, fixed = PENDING, False
+            else:
+                auto, fixed = 'Movie', True
+        elif vid in unfixed_ids:
             auto, fixed = classify(duration, item['snippet'].get('liveBroadcastContent', 'none'),
                                    tab_types.get(vid), short_cache.get(vid))
         else:
             cached = known[vid]
             auto, fixed = cached.get('auto', cached.get('type', 'Movie')), True
-        videos[vid] = {
+        entry = {
             'タイトル': item['snippet']['title'],
             '公開日': item['snippet']['publishedAt'][:10],
             'duration': duration,
@@ -489,6 +637,9 @@ def collect_channel(channel, uploads, catalog_videos, flags, last_good):
             'fixed': fixed,
             'stats': stats_of(item),
         }
+        if is_release:
+            entry['source'] = 'release'
+        videos[vid] = entry
 
     # 最後に正しく取れた値が0以外なのに0で返ってきた項目は、5秒後に1回だけ取り直す。それでも0なら daily では取り直し待ちになる
     def suspects(vid, stats):
@@ -513,8 +664,10 @@ def collect_channel(channel, uploads, catalog_videos, flags, last_good):
     counts = {}
     for v in videos.values():
         counts[v['type']] = counts.get(v['type'], 0) + 1
+    rel_cnt = sum(1 for v in videos.values() if v.get('source') == 'release')
+    rel_note = f'、うちリリース/Topic {rel_cnt}本' if rel_cnt else ''
     print(f'  [{name}] ✓ {len(videos)}本（' + ' / '.join(f'{k}: {n}本' for k, n in sorted(counts.items()))
-          + f'、うち例外設定 {sum(1 for vid in videos if vid in channel_flags)}本）')
+          + f'、うち例外設定 {sum(1 for vid in videos if vid in channel_flags)}本{rel_note}）')
 
     for vid, why in (describe_gone(yt, gone) if gone else {}).items():
         print(f'  [{name}] 一覧から外れた動画（収集をやめます）: {vid} {why} / {known.get(vid, {}).get("タイトル", "")[:40]}')
@@ -565,6 +718,8 @@ def update_catalog(catalog, name, info, result, today):
     for vid, v in videos.items():
         new = {'タレント': name, 'タイトル': v['タイトル'], '公開日': v['公開日'], 'duration': v['duration'],
                'type': v['type'], 'auto': v['auto'], 'fixed': v['fixed']}
+        if v.get('source') == 'release':
+            new['source'] = 'release'
         old = entries.get(vid)
         if old is None:
             new['初記録'] = today

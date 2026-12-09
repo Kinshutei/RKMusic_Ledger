@@ -73,22 +73,27 @@
   },
   {
     "name": "wouca",
-    "channel_id": "UC8TVZmQuOl0GNbpvThwwSdQ"
+    "channel_id": "UC8TVZmQuOl0GNbpvThwwSdQ",
+    "topic_channel_id": "UCZX80DOyZmJc4ppGsOjuLxQ"
   },
   {
     "name": "Diα",
-    "channel_id": "UC80TduEq6Sp4n2DkiUH2eLQ"
+    "channel_id": "UC80TduEq6Sp4n2DkiUH2eLQ",
+    "topic_channel_id": "UCYYl68oAYKmc2fiMPiAqQOg"
   },
   {
     "name": "妃玖",
-    "channel_id": "UCFBc8kuCtTwmtdsBcJoZ3qA"
+    "channel_id": "UCFBc8kuCtTwmtdsBcJoZ3qA",
+    "topic_channel_id": "UCipn6KNm7lpVHLIO4_Vqc8g"
   },
   {
     "name": "HONK THE HORN",
-    "channel_id": "UCQXuGcIoseWY5HmW6-U7teg"
+    "channel_id": "UCQXuGcIoseWY5HmW6-U7teg",
+    "topic_channel_id": "UC5r2N84sAt3f3MGLpfxDAkg"
   },
   {
     "name": "NUROJUNK",
-    "channel_id": "UCuvYHCPdMxfvjW_F9w5LmRA"
+    "channel_id": "UCuvYHCPdMxfvjW_F9w5LmRA",
+    "topic_channel_id": "UCNSDDpx9ZKwOyhl0IgtAPIg"
   }
 ]
